@@ -75,8 +75,9 @@ biomass_growth_rate <- function(params =  c("E" = 0.717, "Q10" = 1.4, "rm" = 0.0
     ## maximum leaf photosyntehstic rate, EQ 17 Jones 1991
     lfmax <- params[["tau"]]*C02
     ## reduce photosynthetic rate for temps outside optimal range
-    ## Table 3, Jones 1991
-    pgred <- ifelse(T < 12 | T >= 35, 0, ifelse(T < 12, 1/12*T, 1))
+    ## PGRED(T), linear interpolation between the values in Table 3, Jones 1991
+    pgred <- approx(x = c(0, 9, 12, 28, 35, 50), y = c(0, 0.67, 1, 1, 0, 0),
+                    xout = T, rule = 2)$y
     ## daily integral of gross photosynthesis
     ## Eq 16 Jones 1991
     pg1 <- (params[["D"]] * lfmax * pgred / params[["K"]])
@@ -98,20 +99,20 @@ biomass_growth_rate <- function(params =  c("E" = 0.717, "Q10" = 1.4, "rm" = 0.0
 #' Jones' 1999 Eq 7, default c("alpha" = 0.8, "nu" = 0.35)
 #' @param tcrit  mean daytime temperature above which fruit abortion start, default 24.4
 #' @param tday average daytime temperature, default = 20
+#' @param fF fF(Td) in Eq 7 Jones 1999, a 0 to 1 modifier of partitioning to fruit
+#' under cool average daily temperatures. ASSUMPTION: the formula is not given in
+#' Jones 1999, so this is set to 1 (no reduction), default 1
 #' @inheritParams biomass_growth_rate
-fruit_dry_matter_rate <- function( T = 15, nodes_pp = 22, bgr = biomass_growth_rate(),
+fruit_dry_matter_rate <- function(fF = 1, nodes_pp = 22, bgr = biomass_growth_rate(),
                                   tcrit = 24.4, tday = 20, n = 30,
                                   params_02 = c("alpha" = 0.8, "nu" = 0.135)){
     ## net aboveground biomas growthrate (g/(m2 d)) Eq 5 Jones 1999
     grnet <- bgr
-    ## overall rate of development (per day) of fruit under current T
-    ## Table 3, Jones 1991
-    rf <-  ifelse(T > 8 | T <= 28, 0.0017 * T - 0.0147, ifelse(T > 28, 0.032, 0))
-    ## function to modify fruit under hot daytime conditions
-    ## Eq 8 Jones 1999
-    gtday <- ifelse(tday < tcrit, 1 - 0.154*(tday - tcrit), 0)
+    ## function to reduce fruit growth under hot daytime conditions
+    ## Eq 8 Jones 1999, no reduction at or below tcrit, restricted to be between 0 and 1
+    gtday <- ifelse(tday > tcrit, pmax(0, 1 - 0.154*(tday - tcrit)), 1)
     ## Eq 7 Jones 1999
-    res <- ifelse(n > nodes_pp, grnet*params_02[["alpha"]]*rf *(1 - exp(-params_02[["nu"]]*(n - nodes_pp)))*gtday,
+    res <- ifelse(n > nodes_pp, grnet*params_02[["alpha"]]*fF*(1 - exp(-params_02[["nu"]]*(n - nodes_pp)))*gtday,
                   0)
     return(res)
 } 
@@ -140,43 +141,81 @@ above_biomass_accumulation <- function(nir = node_init_rate(),
 #' @inheritParams above_biomass_accumulation
 #' @param kappa estimated parameter as Jones 1999, default 5
 #' @param Wm mature fruit, default 0
-mature_fruit_accumulation <- function(n = 3, T = 15, nodes_pp = 22, kappa = 5, Wf = 0 , Wm = 0){
+#' @param DFmax maximum rate of fruit development (per day), default 0.08
+#' (Gainesville estimate, Table 4 Jones 1999)
+mature_fruit_accumulation <- function(n = 3, T = 15, nodes_pp = 22, kappa = 5, Wf = 0 , Wm = 0,
+                                      DFmax = 0.08){
     ## overall rate of development (per day) of fruit under current T
-    ## Table 3, Jones 1991
-    rf <-  ifelse(T > 9 | T <= 28, 0.0017 * T - 0.015, ifelse(T > 28 & T < 35, 0.032, 0))
+    ## ASSUMPTION: the DF(Td) curve is not given in Jones 1999, so the shape of
+    ## the curve in Table 3, Jones 1991 (maximum 0.032) is rescaled to have maximum DFmax
+    rf <-  ifelse(T > 9 & T <= 28, 0.0017 * T - 0.015, ifelse(T > 28 & T < 35, 0.032, 0))
+    rf <- DFmax * pmin(1, rf / 0.032)
     res <- ifelse(n > nodes_pp + kappa, rf *(Wf - Wm), 0)
     return(res)
 }
 
 
 
+#' Generates hourly temperature and PPFD for one day from the daily averages.
+#' ASSUMPTIONS: PPFD follows a half sine curve between sunrise and sunset, and
+#' temperature takes one value during daylight and another at night. Both have the
+#' given daily averages
+#' @param T average daily temperature
+#' @param PPFD average (24 hour) daily PPFD value
+#' @param day_length hours of daylight, default 13
+#' @param tday_diff average daytime minus average daily temperature (degrees C),
+#' default 1 (as the 1994 Gainesville cool treatment, Jones 1999)
+hourly_climate <- function(T, PPFD, day_length = 13, tday_diff = 1){
+    hours <- 0:23 + 0.5 ## mid point of each hour
+    light <- sin(pi*(hours - (12 - day_length/2))/day_length)
+    day <- abs(hours - 12) < day_length/2
+    light[!day] <- 0
+    ppfd <- PPFD*light/mean(light)
+    tday <- T + tday_diff
+    tnight <- T - tday_diff*sum(day)/sum(!day)
+    return(list(T = ifelse(day, tday, tnight), PPFD = ppfd, tday = tday))
+}
 #' Function to calculate final tomato plant Fruit Dry Weight (g/m^2), Total Plant Weight (g/m^2),
 #' and Mature Fruit Dry Weight (g/m^2) for 1) environmental variables daily temperature (degrees C), &
 #' PPFD (photosynthetic photon flux density) values, and 2) student chosen values tomato species, &
 #' fertilizer manure proportion.
 #' @param T average daily temperature
 #' @param PPFD average daily PPFD value
-#' @param manure_effect A scalar multiplier for additive effect of manure (%) on
-#' biomass growth rate of plant
+#' @param manure_effect Proportional increase in the biomass growth rate of the
+#' plant due to manure (e.g., 0.1 is a 10% increase)
 #' @param N Initial number of nodes, default 6
 #' @param LAI  Initial Leaf Area Index, default 0.006
-grow <- function(T, PPFD, manure_effect, N = 6, LAI = 0.006){
+#' @param W Initial aboveground biomass, default 0
+#' @param plant_density number of plants per meter sq, default 3.1
+#' @param nodes_pp the number of nodes per plant when first fruit appears, default 22
+#' @param DFmax maximum rate of fruit development (per day), default 0.08
+#' @inheritParams hourly_climate
+#' @details Node initiation, photosynthesis, and respiration are calculated hourly
+#' and averaged to give daily rates, the state variables are updated daily (Jones 1999)
+grow <- function(T, PPFD, manure_effect, N = 6, LAI = 0.006, W = 0, plant_density = 3.1,
+                 nodes_pp = 22, DFmax = 0.08, day_length = 13, tday_diff = 1){
     ## initial starting values
     Ws <- Wfs <- Wms <- numeric(length(T))
-    W <- Wf <- Wm  <- 0
+    Wf <- Wm  <- 0
     for(j in 1:length(T)){
-        dndt <-  node_init_rate(T[j])
+        climate <- hourly_climate(T = T[j], PPFD = PPFD[j],
+                                  day_length = day_length, tday_diff = tday_diff)
+        ## all rates are per day so the mean of the hourly rates is the daily total
+        dndt <-  mean(node_init_rate(climate$T))
         dlaidt <- leaf_area_development_rate(LAI = LAI,
-                                             plant_density = 3.1,
+                                             plant_density = plant_density,
                                              n = N, nir = dndt)
-        bgr <- biomass_growth_rate(T = T[j], PPFD = PPFD[j],
-                                   LAI = LAI , n = N, W = W, Wm = Wm)
+        bgr <- mean(biomass_growth_rate(T = climate$T, PPFD = climate$PPFD,
+                                        LAI = LAI , n = N, W = W, Wm = Wm))
         bgr <- manure_effect*bgr + bgr
-        dWfdt <- fruit_dry_matter_rate(T = T[j], bgr = bgr, n = N)
+        dWfdt <- fruit_dry_matter_rate(tday = climate$tday, bgr = bgr, n = N,
+                                       nodes_pp = nodes_pp)
         dWdt <- above_biomass_accumulation(LAI = LAI, bgr = bgr,
+                                           params_03 = c("p1" = 2, "rho" = plant_density),
                                            nir = dndt, fdr = dWfdt)
         dWmdt <- mature_fruit_accumulation(n = N, T = T[j],
-                                           Wf = Wf, Wm = Wm)
+                                           Wf = Wf, Wm = Wm,
+                                           nodes_pp = nodes_pp, DFmax = DFmax)
         ## Update
         N <- N + dndt
         LAI <- LAI +  dlaidt
@@ -203,9 +242,14 @@ grow <- function(T, PPFD, manure_effect, N = 6, LAI = 0.006){
 #' one or two plants die respectively. The probability that all plants survive is
 #' the complement of the sum. The default that there is a 10% chance of one plant dying and a 5% chance
 #' of two plants dying.
-tomgro <- function(plant_type, percent_manure, recipes, n_days = 90, prob_die = c(0.1, 0.05)){
+#' @param manure_strength Scales the manure effect (%) on the daily biomass growth rate.
+#' The default was chosen so that the best recipe gives cherry plants about 50% more fruit
+#' than the control, on average over the greenhouse. This is a teaching choice, it is
+#' not taken from Jones 1991 or 1999
+tomgro <- function(plant_type, percent_manure, recipes, n_days = 90, prob_die = c(0.1, 0.05),
+                   manure_strength = 5){
     days <- 1:n_days
-    ## manure effect function
+    ## manure effect (%) function
     manure <- function(x, type = "cherry"){
         if(type == "cherry"){
             res = (3/5)*x - (1/175)*x^2 
@@ -234,22 +278,31 @@ tomgro <- function(plant_type, percent_manure, recipes, n_days = 90, prob_die = 
                 temp_days <- rnorm(n_days, temp_gradient[i, j], 1) +
                     (cos(days)/(n_days/5))
                 ppfd_days <- rnorm(n_days, PPFD_gradient[i, j], 20)
-                ## plant type changes N and LAI intial values
-                ## manure percentage changes biomas growth rate
-                ## by modifying the C02 use efficiency
+                ## plant type changes N and LAI intial values, when fruiting starts
+                ## (nodes_pp), and how fast fruit ripens (DFmax). Cherry fruits and
+                ## ripens earlier. nodes_pp and DFmax are plausible teaching values within
+                ## the range in Table 4 Jones 1999, they are not estimates for these types
+                ## manure percentage changes biomass growth rate
                 ## which is different per plant type
                 if(plant_type[i, j] == "cherry"){
-                    N <- 15
-                    LAI <- 0.06
+                    ## initial values for 1993 Gainesville, Table 2 Jones 1999
+                    N <- 6
+                    LAI <- 0.006
+                    nodes_pp <- 18
+                    DFmax <- 0.08
                     manure_effect <- manure(percent_manure[i, j])
                 }else{
                     if(plant_type[i, j] == "heirloom"){
                         N <- 5
-                        LAI <- 0.09
+                        ## interpolated for 5 nodes from the initial values in Table 2 Jones 1999
+                        LAI <- 0.005
+                        nodes_pp <- 22
+                        DFmax <- 0.04
                         manure_effect <- manure(percent_manure[i, j], "heirloom")
                     }
                 }
-                gr <- grow(T = temp_days, PPFD = ppfd_days, manure_effect = manure_effect, N = N, LAI = LAI)
+                gr <- grow(T = temp_days, PPFD = ppfd_days, manure_effect = manure_strength*manure_effect/100,
+                           N = N, LAI = LAI, nodes_pp = nodes_pp, DFmax = DFmax)
                 outputW[i, j] <- gr[1]
                 outputWf[i, j] <- gr[2]
                 outputWm[i, j] <- gr[3]
