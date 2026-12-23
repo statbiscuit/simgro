@@ -263,10 +263,10 @@ tomgro <- function(plant_type, percent_manure, recipes, n_days = 90, prob_die = 
     ## hardcoded horrible nonsense
     ## Note these are the path indecies
     ## (5, 1), (5, 2), (5, 3), (4, 5), (4, 6), (4, 7)
-    ## from left to right PPFD gets stronger
-    PPFD_gradient <- matrix(rep(seq(140, 200, length.out = 7), each = 7), nrow = 7)
-    ## from top to bottom temp gets cooler
-    temp_gradient <- matrix(rep(seq(28, 21, length.out = 7), each = 7), nrow = 7, byrow = TRUE)
+    ## from left to right PPFD gets stronger (the known gradient, columns are the blocks)
+    PPFD_gradient <- matrix(rep(seq(60, 280, length.out = 7), each = 7), nrow = 7)
+    ## from top to bottom temp gets cooler (kept small as it is unknown to students)
+    temp_gradient <- matrix(rep(seq(26, 21, length.out = 7), each = 7), nrow = 7, byrow = TRUE)
     ## path index
     idx <- cbind(c(5, 5, 5, 4, 4, 4,1:7), c(1:3, 5:7, rep(4,7)))
     temp_gradient[idx] <- PPFD_gradient[idx] <-  NA
@@ -277,7 +277,8 @@ tomgro <- function(plant_type, percent_manure, recipes, n_days = 90, prob_die = 
             if(!is.na(temp_gradient[i, j]) & !is.na(PPFD_gradient[i, j]) & !is.na(percent_manure[i, j])){
                 temp_days <- rnorm(n_days, temp_gradient[i, j], 1) +
                     (cos(days)/(n_days/5))
-                ppfd_days <- rnorm(n_days, PPFD_gradient[i, j], 20)
+                ## light cannot be negative
+                ppfd_days <- pmax(0, rnorm(n_days, PPFD_gradient[i, j], 20))
                 ## plant type changes N and LAI intial values, when fruiting starts
                 ## (nodes_pp), and how fast fruit ripens (DFmax). Cherry fruits and
                 ## ripens earlier. nodes_pp and DFmax are plausible teaching values within
@@ -326,8 +327,8 @@ tomgro <- function(plant_type, percent_manure, recipes, n_days = 90, prob_die = 
     ## probability of two plants dying is prob_die[2]
     kill_plant <- sample(c("survived", "single_plant_died", "two_plants_died"),
                          size = 1, prob = c((1 - sum(prob_die)), prob_die[1], prob_die[2]))
-    if(kill_plant == "single_plant_died") idx <- sample(1:36, size = 1)
-    if(kill_plant == "two_plants_died") idx <- sample(1:36, size = 2)
+    if(kill_plant == "single_plant_died") idx <- sample(seq_len(nrow(output)), size = 1)
+    if(kill_plant == "two_plants_died") idx <- sample(seq_len(nrow(output)), size = min(2, nrow(output)))
     if(kill_plant != "survived") output[idx, 7:9] <- NA
     output$survived <- ifelse(is.na(output$total_plant_weight), "no", "yes")
     output$recipe <- names(recipes)[match(output$percent_manure, recipes)]
